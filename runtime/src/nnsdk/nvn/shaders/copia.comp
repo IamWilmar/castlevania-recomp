@@ -1,0 +1,22 @@
+#version 450
+// Copia los bytes de una zona de la textura de la ventana tal cual: la lee por una vista UNORM (sin decodificar su sRGB) y
+// los escribe en una imagen propia UNORM. Sustituye a vkCmdCopyImage al presentar (fsr::blit_encoded): en el driver del
+// Adreno cada vkCmdCopyImage pide memoria al kernel (gsl_memory_alloc), ~1 ms del hilo de envío por frame, y Castlevania en
+// modo TV se quedaba en 56 fps. con0: origen (xy) y tamaño (zw) de la zona, en texels.
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Const { uvec4 con0; };
+layout(set = 0, binding = 0) uniform sampler2D source;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D target;
+void put(uvec2 p) {
+    if (p.x >= con0.z || p.y >= con0.w) return;
+    ivec2 q = ivec2(p + con0.xy);
+    imageStore(target, q, texelFetch(source, q, 0));
+}
+void main() {
+    // Como las pasadas del FSR: 64 hilos y 16x16 texels por grupo (cuatro cuadros de 8x8).
+    uvec2 p = uvec2(gl_LocalInvocationID.x & 7u, gl_LocalInvocationID.x >> 3u) + uvec2(gl_WorkGroupID.x << 4u, gl_WorkGroupID.y << 4u);
+    put(p);
+    put(p + uvec2(8u, 0u));
+    put(p + uvec2(0u, 8u));
+    put(p + uvec2(8u, 8u));
+}

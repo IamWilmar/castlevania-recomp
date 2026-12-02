@@ -23,7 +23,9 @@ bool record(VkCommandBuffer cmd, VkImageView src, VkExtent2D src_extent, VkExten
 // textura (src_extent) y formato raw_format (el UNORM del sRGB de src), y se escala esa zona a dst: lo mismo que haría el
 // blit si la textura de la ventana fuera UNORM. src en GENERAL; dst, del swapchain (no sRGB), en TRANSFER_DST_OPTIMAL.
 // false si no puede: quien llama hace el blit directo.
-bool blit_encoded(VkCommandBuffer cmd, VkImage src, VkFormat raw_format, VkExtent2D src_extent, VkRect2D rect, VkImage dst,
-                  VkExtent2D dst_extent);
+// src_raw_view: una vista de src con raw_format (la textura es MUTABLE): con ella la copia la hace un shader de cómputo
+// (copia.comp) en vez de vkCmdCopyImage, que en el driver del Adreno pide memoria al kernel en cada llamada. Nula: la copia.
+bool blit_encoded(VkCommandBuffer cmd, VkImage src, VkImageView src_raw_view, VkFormat raw_format, VkExtent2D src_extent,
+                  VkRect2D rect, VkImage dst, VkExtent2D dst_extent);
 
 }  // namespace nvn::fsr

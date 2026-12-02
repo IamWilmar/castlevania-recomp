@@ -2043,13 +2043,16 @@ private:
     // invalidate() sube un contador por cada página de 4 KB escrita, y una copia guarda la suma de los de sus páginas al
     // hacerse: solo vale mientras esa suma no cambie (con la primera comparación barata: si no se ha invalidado nada
     // desde entonces, ni se suma). Una colisión de páginas en la tabla de contadores solo hace copiar de más.
+    // tag: los bytes a cero que lleva la copia detrás (los UBO más cortos que lo que lee el shader, ver zero_pad en draw):
+    // una copia con ceros solo vale para quien pide esos mismos ceros. Antes esas no se apuntaban y cada draw volvía a
+    // leer el UBO (safe_read: una llamada al sistema), a copiarlo y a escribir hasta 64 KB de ceros.
     class CopiedTable {
     public:
-        const std::pair<VkBuffer, VkDeviceSize>* find(uint64_t address, uint64_t size) {
-            for (size_t i = slot(address, size), n = 0; n < kProbe; i = (i + 1) & (kSize - 1), n++) {
+        const std::pair<VkBuffer, VkDeviceSize>* find(uint64_t address, uint64_t size, uint64_t tag = 0) {
+            for (size_t i = slot(address, size ^ tag << 32), n = 0; n < kProbe; i = (i + 1) & (kSize - 1), n++) {
                 Slot& e = slots_[i];
                 if (e.epoch != epoch_) return nullptr;
-                if (e.address == address && e.size == size) {
+                if (e.address == address && e.size == size && e.tag == tag) {
                     if (e.invalidations != invalidations_) {
                         if (stamp(address, size) != e.stamp) return nullptr;
                         e.invalidations = invalidations_;
@@ -2059,11 +2062,11 @@ private:
             }
             return nullptr;
         }
-        void insert(uint64_t address, uint64_t size, VkBuffer buffer, VkDeviceSize offset) {
-            for (size_t i = slot(address, size), n = 0; n < kProbe; i = (i + 1) & (kSize - 1), n++) {
+        void insert(uint64_t address, uint64_t size, VkBuffer buffer, VkDeviceSize offset, uint64_t tag = 0) {
+            for (size_t i = slot(address, size ^ tag << 32), n = 0; n < kProbe; i = (i + 1) & (kSize - 1), n++) {
                 Slot& e = slots_[i];
-                if (e.epoch != epoch_ || (e.address == address && e.size == size)) {
-                    e = {address, size, epoch_, stamp(address, size), invalidations_, {buffer, offset}};
+                if (e.epoch != epoch_ || (e.address == address && e.size == size && e.tag == tag)) {
+                    e = {address, size, epoch_, stamp(address, size), invalidations_, {buffer, offset}, tag};
                     return;
                 }
             }
@@ -2081,6 +2084,7 @@ private:
         struct Slot {
             uint64_t address = 0, size = 0, epoch = 0, stamp = 0, invalidations = 0;
             std::pair<VkBuffer, VkDeviceSize> value{};
+            uint64_t tag = 0;
         };
         static size_t slot(uint64_t address, uint64_t size) {
             uint64_t h = (address ^ (size * 0x9E3779B97F4A7C15ULL)) * 0xff51afd7ed558ccdULL;
@@ -2182,6 +2186,12 @@ private:
     uint32_t fb_memo_next_ = 0;
     uint64_t fb_gen_ = 1;
     uint64_t prof_copied_bytes_ = 0;
+    // Perfil (con registro): UBO subidos con ceros detrás, cuántos bytes de ceros, cuántos hasta 64 KB (el shader los indexa
+    // con un valor y el traductor no sabe hasta dónde lee), cuántos se reaprovecharon en el envío y cuántas lecturas seguras
+    // (safe_read) se hicieron. Interruptor sin_reusar_ceros (en vivo): las copias con ceros no se reaprovechan, como antes.
+    uint64_t prof_pad_bytes_ = 0, prof_pad_copies_ = 0, prof_pad_dynamic_ = 0, prof_pad_reused_ = 0, prof_safe_reads_ = 0;
+    bool pad_copies_off_ = false;
+    bool safe_reads_always_ = false;  // interruptor lectura_segura_siempre
     // DEPURACIÓN (perfil): bytes copiados por (dirección, tamaño, si es SSBO y la etapa), para ver qué rangos pesan.
     std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> prof_copied_ranges_;  // clave -> (bytes, veces)
     void note_copy(uint64_t address, uint64_t size, bool ssbo, int stage) {
@@ -2355,9 +2365,11 @@ private:
     // g_memory_pools entero (con su mutex; MH Rise reparte sus mallas en decenas de pools de 4 MB, y casi todos sus draws
     // son multi-draw). Los últimos encontrados se recuerdan mientras no se cree ni se destruya ningún pool
     // (Objects::generation). <datos>/sin_memo_pools (en vivo): se recorre siempre, como antes.
-    bool pool_range(uint64_t address, uint64_t* start, uint64_t* size);
+    // buffers (opcional): el pool tiene buffers o el juego pidió su dirección (MemoryPool::buffers).
+    bool pool_range(uint64_t address, uint64_t* start, uint64_t* size, bool* buffers = nullptr);
     struct PoolMemo {
         uint64_t start = 0, size = 0;
+        bool buffers = false;  // nunca pasa de true a false: con false aquí solo se es más prudente de la cuenta
     };
     static constexpr int kPoolMemo = 8;
     PoolMemo pool_memo_[kPoolMemo];
@@ -3936,6 +3948,8 @@ void Executor::read_flags() {
     logic_or_off_ = NVN_FLAG("sin_or_emulado");
     integer_off_ = NVN_FLAG("sin_variante_entera");
     ubo_pad_off_ = NVN_FLAG("sin_ubo_ceros");
+    pad_copies_off_ = NVN_FLAG("sin_reusar_ceros");
+    safe_reads_always_ = NVN_FLAG("lectura_segura_siempre");
     discard_own_pass_ = NVN_FLAG("descarte_pase_propio");
     patch_overlays_ = !NVN_FLAG("sin_parchear_overlays");
     keep_gpu_overlays_ = !NVN_FLAG("sin_conservar_overlays");
@@ -8810,8 +8824,10 @@ void Executor::draw(const cmd::Draw& in) {
                 push_buffer(ov->buffer, ov_offset, size);
             } else if (mir) {
                 push_buffer(mir->buffer, mirror_offset, range.size);
-            } else if (const auto* hit = from_game && !zero_pad ? copied_.find(range.address, size) : nullptr) {
-                push_buffer(hit->first, hit->second, size);  // ya copiado en este envío
+            } else if (const auto* hit = from_game && (!zero_pad || !pad_copies_off_)
+                                             ? copied_.find(range.address, size, zero_pad) : nullptr) {
+                push_buffer(hit->first, hit->second, size + zero_pad);  // ya copiado en este envío (con los mismos ceros)
+                if (zero_pad) prof_pad_reused_++;
             } else {
                 if (from_game && size >= (4u << 20) && NVN_FLAG("medir_cambios")) measure_changes(range.address, range.size);
                 Staging::Alloc a = staging_->alloc(size + zero_pad, r.kind == Resource::UniformBuffer ? ubo_align : ssbo_align);
@@ -8819,20 +8835,36 @@ void Executor::draw(const cmd::Draw& in) {
                 // Disco Elysium (Unity) libera la memoria de un pool con comandos aún en cola que lo leen: en la Switch
                 // leerían lo que quedara; aquí bionic ya ha devuelto esas páginas y la copia caía. Fuera de todo pool
                 // vivo, ceros (una línea de aviso).
-                if (src && range.size && from_game && !safe_read(a.data, src, size)) {
-                    static int logged = 0;
-                    if (first_times(logged, 8))
-                        NVN_LOG("buffer %#llx+%llu sin memoria (liberado con comandos en cola): ceros\n",
-                                static_cast<unsigned long long>(range.address), static_cast<unsigned long long>(size));
-                    memset(a.data, 0, size);
+                // Lectura segura (process_vm_readv: una llamada al sistema por copia, ~3600 por frame en las zonas con
+                // muchos sprites de Castlevania, el 14 % del hilo) solo fuera de un pool vivo con buffers: finalizar uno
+                // de esos espera a que la cola reproduzca lo enviado (nvnMemoryPoolFinalize, replay_barrier), así que su
+                // memoria no puede desaparecer mientras se reproduce este draw. <datos>/lectura_segura_siempre (en vivo):
+                // todas por la llamada, como antes.
+                uint64_t pool_start = 0, pool_size = 0;
+                bool pool_buffers = false;
+                const bool plain = from_game && src && range.size && !safe_reads_always_ &&
+                                   pool_range(range.address, &pool_start, &pool_size, &pool_buffers) && pool_buffers &&
+                                   range.address + size <= pool_start + pool_size;
+                if (src && range.size && from_game && !plain) {
+                    prof_safe_reads_++;
+                    if (!safe_read(a.data, src, size)) {  // (si sale bien ya está copiado: antes se copiaba otra vez)
+                        static int logged = 0;
+                        if (first_times(logged, 8))
+                            NVN_LOG("buffer %#llx+%llu sin memoria (liberado con comandos en cola): ceros\n",
+                                    static_cast<unsigned long long>(range.address), static_cast<unsigned long long>(size));
+                        memset(a.data, 0, size);
+                    }
                 } else if (src && range.size)
                     memcpy(a.data, src, size);
                 else
                     memset(a.data, 0, size);
                 if (zero_pad) memset(a.data + size, 0, zero_pad);
                 prof_copied_bytes_ += size;
+                prof_pad_bytes_ += zero_pad;
+                prof_pad_copies_ += zero_pad != 0;
+                prof_pad_dynamic_ += zero_pad != 0 && size + zero_pad >= 65536;
                 note_copy(range.address, size, r.kind == Resource::StorageBuffer, s);
-                if (from_game && !zero_pad) copied_.insert(range.address, size, a.buffer, a.offset);
+                if (from_game && (!zero_pad || !pad_copies_off_)) copied_.insert(range.address, size, a.buffer, a.offset, zero_pad);
                 push_buffer(a.buffer, a.offset, size + zero_pad);
             }
             VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -9668,7 +9700,7 @@ void Executor::preload_mirrors() {
     if (mirror_batch_barrier_) full_barrier();  // las copias, visibles para todo lo que venga
 }
 
-bool Executor::pool_range(uint64_t address, uint64_t* start, uint64_t* size) {
+bool Executor::pool_range(uint64_t address, uint64_t* start, uint64_t* size, bool* buffers) {
     const bool memo = !NVN_FLAG("sin_memo_pools");
     const uint64_t generation = g_memory_pools.generation();  // antes de recorrer: lo que cambie durante, invalida el memo
     if (memo && generation == pool_memo_generation_)
@@ -9677,26 +9709,29 @@ bool Executor::pool_range(uint64_t address, uint64_t* start, uint64_t* size) {
                 if (prof_timing_) fine_.pool_memo++;
                 *start = m.start;
                 *size = m.size;
+                if (buffers) *buffers = m.buffers;
                 return true;
             }
     if (prof_timing_) fine_.pool_scans++;
-    bool found = false;
+    bool found = false, with_buffers = false;
     g_memory_pools.find_if([&](const void*, const MemoryPool& pool) {
         if (prof_timing_) fine_.pool_visits++;
         const auto s = reinterpret_cast<uint64_t>(pool.storage);
         if (address < s || address >= s + pool.size) return false;
         *start = s;
         *size = pool.size;
+        with_buffers = pool.buffers;
         found = true;
         return true;
     });
+    if (buffers) *buffers = found && with_buffers;
     if (!found || !memo) return found;
     if (generation != pool_memo_generation_) {
         for (PoolMemo& m : pool_memo_) m = {};
         pool_memo_generation_ = generation;
         pool_memo_next_ = 0;
     }
-    pool_memo_[pool_memo_next_] = {*start, *size};
+    pool_memo_[pool_memo_next_] = {*start, *size, with_buffers};
     pool_memo_next_ = (pool_memo_next_ + 1) % kPoolMemo;
     return true;
 }
@@ -11008,7 +11043,9 @@ bool Executor::blit(Texture& t, const VkRect2D& crop, VkImage dst, VkFormat form
     if (raw_info) present_view.flags = kViewFormat, present_view.format = raw;
     if (fsr_ok && x0 == 0 && y0 == 0 && fsr::record(cmd, view(t, present_view, false), size, viewport, dst, format, extent, easu))
         return true;
-    if (raw_info && fsr::blit_encoded(cmd, t.image, raw_info->vk, size, VkRect2D{{x0, y0}, viewport}, dst, extent)) return true;
+    if (raw_info && fsr::blit_encoded(cmd, t.image, view(t, present_view, false), raw_info->vk, size, VkRect2D{{x0, y0}, viewport},
+                                      dst, extent))
+        return true;
     VkImageBlit b{};
     b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     b.srcOffsets[0] = {x0, y0, 0};
@@ -12208,6 +12245,11 @@ void Executor::profile_frame() {
             "(%.1f al empezar el envío)\n",
             prof_copied_bytes_ / double(period) / 1048576.0, mirrors_.size(), static_cast<unsigned long long>(mirror_bytes_ >> 20),
             prof_mirror_bytes_ / double(period) / 1048576.0, prof_mirror_preloads_ / double(period));
+    NVN_LOG("perfil: UBO con ceros detrás por frame: %.1f copias (%.1f de 64 KB), %.2f MB de ceros, %.1f reaprovechadas; "
+            "%.1f lecturas seguras de memoria del juego por frame%s\n", prof_pad_copies_ / double(period),
+            prof_pad_dynamic_ / double(period), prof_pad_bytes_ / double(period) / 1048576.0, prof_pad_reused_ / double(period),
+            prof_safe_reads_ / double(period), pad_copies_off_ ? " (sin_reusar_ceros)" : "");
+    prof_pad_bytes_ = prof_pad_copies_ = prof_pad_dynamic_ = prof_pad_reused_ = prof_safe_reads_ = 0;
     prof_mirror_bytes_ = 0;
     prof_mirror_preloads_ = 0;
     size_t bindless_layouts = 0;

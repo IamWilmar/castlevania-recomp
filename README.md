@@ -12,7 +12,7 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 
 ## Status
 
-**Version 0.3 — playable, early.** Tested on the Flip 2 from the title screen into the prologue (the Paris
+**Version 0.6 — playable, early.** Tested on the Flip 2 from the title screen into the prologue (the Paris
 harbour and the first rooms of the sewers): 60 fps, upscaled from the game's 720p output to 1080p with AMD FSR 1 when it fits in the frame
 and with a lighter bilinear + RCAS pass when it does not. It has not been played through yet: later areas may still show
 problems.
